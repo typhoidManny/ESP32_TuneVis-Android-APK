@@ -25,8 +25,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
@@ -60,24 +62,37 @@ import java.util.Locale
 
 class MainActivity : ComponentActivity() {
     private var hasNotificationAccess by mutableStateOf(false)
+    private var hasAudioPermission by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        hasNotificationAccess = isNotificationListenerEnabled()
+        refreshPermissions()
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
         )
         setContent {
             BleVisualizerTheme {
-                BleVisualizerScreen(hasNotificationAccess = hasNotificationAccess)
+                BleVisualizerScreen(
+                    hasNotificationAccess = hasNotificationAccess,
+                    hasAudioPermission = hasAudioPermission,
+                    onRefreshPermissions = ::refreshPermissions
+                )
             }
         }
     }
 
     override fun onResume() {
         super.onResume()
+        refreshPermissions()
+    }
+
+    private fun refreshPermissions() {
         hasNotificationAccess = isNotificationListenerEnabled()
+        hasAudioPermission = AudioCaptureHub.hasAudioPermission(this)
+        if (hasAudioPermission) {
+            AudioCaptureHub.retryIfNeeded(this)
+        }
     }
 
     private fun isNotificationListenerEnabled(): Boolean {
@@ -91,7 +106,11 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun BleVisualizerScreen(hasNotificationAccess: Boolean) {
+fun BleVisualizerScreen(
+    hasNotificationAccess: Boolean,
+    hasAudioPermission: Boolean,
+    onRefreshPermissions: () -> Unit
+) {
     val context = LocalContext.current
     val activity = context as? Activity
     val uiState by BleVizService.uiState.collectAsState()
@@ -125,6 +144,7 @@ fun BleVisualizerScreen(hasNotificationAccess: Boolean) {
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
+        onRefreshPermissions()
         val deniedCore = pendingRequired.filter { perm ->
             ContextCompat.checkSelfPermission(context, perm) != PackageManager.PERMISSION_GRANTED
         }
@@ -200,7 +220,7 @@ fun BleVisualizerScreen(hasNotificationAccess: Boolean) {
             text = {
                 Text(
                     "Old School BLE Visualizer needs Bluetooth access to connect to your ESP32 " +
-                        "and Microphone access to analyze audio frequencies."
+                        "and Microphone access to analyze audio frequencies for BLE and Android Auto."
                 )
             },
             confirmButton = {
@@ -228,19 +248,35 @@ fun BleVisualizerScreen(hasNotificationAccess: Boolean) {
         )
     }
 
+    val carStatusText = when {
+        uiState.isCarActive -> "Android Auto: Active"
+        hasAudioPermission -> "Android Auto: Ready"
+        else -> "Android Auto: Grant audio permission below"
+    }
+
     Scaffold { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(text = "Old School BLE Visualizer", style = MaterialTheme.typography.headlineSmall)
             Text(
-                text = "Status: ${permissionMessage ?: uiState.statusText}",
+                text = "BLE: ${permissionMessage ?: uiState.statusText}",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = carStatusText,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (uiState.isCarActive) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                }
             )
 
             if (uiState.currentTrack.isNotEmpty()) {
@@ -251,6 +287,22 @@ fun BleVisualizerScreen(hasNotificationAccess: Boolean) {
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+
+            if (!hasAudioPermission) {
+                OutlinedButton(
+                    onClick = {
+                        requestPermissionsFor(
+                            required = audioPermissions,
+                            includeNotifications = false
+                        ) {
+                            onRefreshPermissions()
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Grant Audio Permission (for Android Auto)")
+                }
             }
 
             if (!hasNotificationAccess) {

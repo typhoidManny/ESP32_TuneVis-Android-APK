@@ -17,18 +17,10 @@ import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.media.AudioFormat
-import android.media.AudioRecord
-import android.media.MediaMetadata
-import android.media.MediaRecorder
-import android.media.audiofx.Visualizer
-import android.media.session.MediaSessionManager
-import android.media.session.PlaybackState
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -53,21 +45,12 @@ private const val MIN_FRAME_INTERVAL_MS = 40L // ~25 Hz steady stream without co
 private const val WRITE_WATCHDOG_MS = 250L
 private const val META_POLL_INTERVAL_MS = 1_500L
 
-enum class AudioSourceMode {
-    OUTPUT_MIX,
-    MICROPHONE;
-
-    companion object {
-        fun fromNameOrNull(name: String?): AudioSourceMode? =
-            entries.firstOrNull { it.name == name }
-    }
-}
-
 data class VizUiState(
     val statusText: String = "Disconnected",
     val isScanning: Boolean = false,
     val isConnected: Boolean = false,
     val isStreaming: Boolean = false,
+    val isCarActive: Boolean = false,
     val sourceMode: AudioSourceMode = AudioSourceMode.OUTPUT_MIX,
     val sensitivity: Float = 1.0f,
     val currentTrack: String = "",
@@ -91,19 +74,36 @@ class BleVizService : Service() {
         val uiState: StateFlow<VizUiState> = _uiState.asStateFlow()
 
         @Volatile
-        private var sharedSensitivity: Float = 1.0f
+        private var lastUiBandUpdateMs = 0L
 
-        fun updateConfig(context: Context, sourceMode: AudioSourceMode, sensitivity: Float) {
-            val prev = _uiState.value
-            sharedSensitivity = sensitivity
-            _uiState.update { it.copy(sourceMode = sourceMode, sensitivity = sensitivity) }
-
-            if (prev.isStreaming && prev.sourceMode != sourceMode) {
-                sendCommand(context, ACTION_UPDATE_CONFIG) {
-                    putExtra(EXTRA_SOURCE_MODE, sourceMode.name)
-                    putExtra(EXTRA_SENSITIVITY, sensitivity)
+        init {
+            AudioCaptureHub.addStateListener {
+                _uiState.update { state ->
+                    val capturing = AudioCaptureHub.isCapturing
+                    state.copy(
+                        isCarActive = AudioCaptureHub.isCarActive,
+                        sourceMode = AudioCaptureHub.sourceMode,
+                        sensitivity = AudioCaptureHub.sensitivity,
+                        currentTrack = AudioCaptureHub.currentTrack,
+                        bands = if (capturing) state.bands else List(NUM_BANDS) { 0 }
+                    )
                 }
             }
+            AudioCaptureHub.addFrameListener { bands ->
+                val now = System.currentTimeMillis()
+                if ((now - lastUiBandUpdateMs) < MIN_FRAME_INTERVAL_MS) return@addFrameListener
+                lastUiBandUpdateMs = now
+                val previewList = List(bands.size) { i -> bands[i].toInt() and 0xFF }
+                _uiState.update { it.copy(bands = previewList) }
+            }
+        }
+
+        fun updateConfig(context: Context, sourceMode: AudioSourceMode, sensitivity: Float) {
+            AudioCaptureHub.updateConfig(
+                context = context,
+                newSourceMode = sourceMode,
+                newSensitivity = sensitivity
+            )
         }
 
         fun sendCommand(context: Context, action: String, extras: Intent.() -> Unit = {}) {
@@ -120,7 +120,6 @@ class BleVizService : Service() {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val spectrumProcessor = SpectrumProcessor(NUM_BANDS)
 
     private val bluetoothAdapter: BluetoothAdapter?
         get() = getSystemService(BluetoothManager::class.java)?.adapter
@@ -135,14 +134,6 @@ class BleVizService : Service() {
     private var userRequestedDisconnect = false
     private var resumeStreamingOnReconnect = false
 
-    private var currentSessionId = 0
-    private var currentSourceMode = AudioSourceMode.OUTPUT_MIX
-
-    private var visualizer: Visualizer? = null
-    private var audioRecord: AudioRecord? = null
-    private var micThread: Thread? = null
-    private val micRunning = AtomicBoolean(false)
-
     private var scanTimeoutRunnable: Runnable? = null
     private var reconnectRunnable: Runnable? = null
     private var metaPollRunnable: Runnable? = null
@@ -153,9 +144,27 @@ class BleVizService : Service() {
     @Volatile
     private var lastSendMs = 0L
 
+    private val bleFrameListener: (ByteArray) -> Unit = { bands ->
+        sendBandsToBle(bands)
+    }
+
+    private val hubStateListener: () -> Unit = {
+        mainHandler.post {
+            if (_uiState.value.isStreaming) {
+                val status = if (AudioCaptureHub.isCapturing) {
+                    streamingStatusText()
+                } else {
+                    AudioCaptureHub.lastError ?: "Audio capture paused"
+                }
+                updateState { copy(statusText = status) }
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        AudioCaptureHub.addStateListener(hubStateListener)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -175,16 +184,14 @@ class BleVizService : Service() {
                 cancelPendingReconnect()
                 stopBleScan()
                 stopMetadataPolling()
-                stopAudioCapture()
+                stopBleAudioCapture()
                 closeGatt()
                 updateState {
                     copy(
                         isScanning = false,
                         isConnected = false,
                         isStreaming = false,
-                        statusText = "Disconnected",
-                        currentTrack = "",
-                        bands = List(NUM_BANDS) { 0 }
+                        statusText = "Disconnected"
                     )
                 }
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -192,23 +199,27 @@ class BleVizService : Service() {
             }
 
             ACTION_START_VIZ -> {
-                currentSessionId = intent.getIntExtra(EXTRA_AUDIO_SESSION_ID, currentSessionId)
-                AudioSourceMode.fromNameOrNull(intent.getStringExtra(EXTRA_SOURCE_MODE))?.let {
-                    currentSourceMode = it
-                }
-                sharedSensitivity = intent.getFloatExtra(EXTRA_SENSITIVITY, sharedSensitivity)
+                val sid = intent.getIntExtra(EXTRA_AUDIO_SESSION_ID, AudioCaptureHub.sessionId)
+                val mode = AudioSourceMode.fromNameOrNull(intent.getStringExtra(EXTRA_SOURCE_MODE))
+                    ?: AudioCaptureHub.sourceMode
+                val sens = intent.getFloatExtra(EXTRA_SENSITIVITY, AudioCaptureHub.sensitivity)
+                AudioCaptureHub.updateConfig(
+                    context = this,
+                    newSourceMode = mode,
+                    newSensitivity = sens,
+                    newSessionId = sid
+                )
                 promoteToForeground(includeMic = true)
-                startAudioCapture()
+                startBleAudioCapture()
             }
 
             ACTION_STOP_VIZ -> {
                 resumeStreamingOnReconnect = false
-                stopAudioCapture()
+                stopBleAudioCapture()
                 updateState {
                     copy(
                         isStreaming = false,
-                        statusText = if (isConnected) "Stopped streaming (connected)" else statusText,
-                        bands = List(NUM_BANDS) { 0 }
+                        statusText = if (isConnected) "Stopped streaming (connected)" else statusText
                     )
                 }
                 if (_uiState.value.isConnected) {
@@ -219,26 +230,24 @@ class BleVizService : Service() {
             ACTION_UPDATE_CONFIG -> {
                 val newMode = AudioSourceMode.fromNameOrNull(
                     intent.getStringExtra(EXTRA_SOURCE_MODE)
-                ) ?: currentSourceMode
-                sharedSensitivity = intent.getFloatExtra(EXTRA_SENSITIVITY, sharedSensitivity)
-                val modeChanged = newMode != currentSourceMode
-                currentSourceMode = newMode
-                updateState { copy(sourceMode = currentSourceMode, sensitivity = sharedSensitivity) }
-
-                if (modeChanged && _uiState.value.isStreaming) {
-                    promoteToForeground(includeMic = true)
-                    startAudioCapture()
-                }
+                ) ?: AudioCaptureHub.sourceMode
+                val newSens = intent.getFloatExtra(EXTRA_SENSITIVITY, AudioCaptureHub.sensitivity)
+                AudioCaptureHub.updateConfig(
+                    context = this,
+                    newSourceMode = newMode,
+                    newSensitivity = newSens
+                )
             }
         }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        AudioCaptureHub.removeStateListener(hubStateListener)
         cancelPendingReconnect()
         stopBleScan()
         stopMetadataPolling()
-        stopAudioCapture()
+        stopBleAudioCapture()
         closeGatt()
         super.onDestroy()
     }
@@ -275,12 +284,7 @@ class BleVizService : Service() {
         }
     }
 
-    private fun hasAudioPermission(): Boolean {
-        return ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
-    }
+    private fun hasAudioPermission(): Boolean = AudioCaptureHub.hasAudioPermission(this)
 
     // -------------------------------------------------------------------------
     // Foreground Notification
@@ -559,7 +563,7 @@ class BleVizService : Service() {
                         resumeStreamingOnReconnect = true
                     }
                     stopMetadataPolling()
-                    stopAudioCapture()
+                    stopBleAudioCapture()
                     rxCharacteristic = null
                     metaCharacteristic = null
                     lastSentTrack = ""
@@ -582,9 +586,7 @@ class BleVizService : Service() {
                             copy(
                                 isConnected = false,
                                 isStreaming = false,
-                                statusText = text,
-                                currentTrack = "",
-                                bands = List(NUM_BANDS) { 0 }
+                                statusText = text
                             )
                         }
                     }
@@ -634,7 +636,7 @@ class BleVizService : Service() {
                     startMetadataPolling()
                     if (resumeStreamingOnReconnect) {
                         resumeStreamingOnReconnect = false
-                        startAudioCapture()
+                        startBleAudioCapture()
                     }
                 } else {
                     updateState { copy(statusText = "RX characteristic not found") }
@@ -676,35 +678,11 @@ class BleVizService : Service() {
     fun sendCurrentTrackMetadata(context: Context = this) {
         if (gattClient == null || metaCharacteristic == null) return
 
-        val msm = context.getSystemService(MEDIA_SESSION_SERVICE) as? MediaSessionManager ?: return
-        val listener = ComponentName(context, MediaNotificationListener::class.java)
+        val clean = AudioCaptureHub.refreshTrackMetadata(context) ?: return
+        val bleTrack = clean.ifEmpty { "No Media" }
+        if (bleTrack == lastSentTrack && pendingMetaTrack == null) return
 
-        val controllers = try {
-            msm.getActiveSessions(listener)
-        } catch (_: SecurityException) {
-            return // User hasn't granted Notification Access yet
-        }
-
-        val activeController = controllers.firstOrNull {
-            it.playbackState?.state == PlaybackState.STATE_PLAYING
-        } ?: controllers.firstOrNull()
-
-        val meta = activeController?.metadata
-        val title = meta?.getString(MediaMetadata.METADATA_KEY_TITLE).orEmpty()
-        val artist = meta?.getString(MediaMetadata.METADATA_KEY_ARTIST).orEmpty()
-
-        val raw = when {
-            title.isNotEmpty() && artist.isNotEmpty() -> "$title - $artist"
-            title.isNotEmpty() -> title
-            else -> "No Media"
-        }
-
-        // Strip non-ASCII chars so Adafruit_GFX doesn't print garbled symbols
-        val clean = raw.replace(Regex("[^\\x20-\\x7E]"), "").take(120)
-        _uiState.update { it.copy(currentTrack = clean) }
-        if (clean == lastSentTrack && pendingMetaTrack == null) return
-
-        pendingMetaTrack = clean
+        pendingMetaTrack = bleTrack
         flushPendingMetadata()
     }
 
@@ -761,12 +739,9 @@ class BleVizService : Service() {
         }
     }
 
-    private fun sendBands(bands: ByteArray) {
+    private fun sendBandsToBle(bands: ByteArray) {
         val now = System.currentTimeMillis()
         if ((now - lastSendMs) < MIN_FRAME_INTERVAL_MS) return
-
-        val previewList = List(bands.size) { i -> bands[i].toInt() and 0xFF }
-        _uiState.update { it.copy(bands = previewList) }
 
         val gatt = gattClient ?: return
         val charRx = rxCharacteristic ?: return
@@ -792,210 +767,40 @@ class BleVizService : Service() {
     }
 
     // -------------------------------------------------------------------------
-    // Audio Capture: Output Mix (Visualizer) & Microphone (DRM-compatible FFT)
+    // Shared Audio Capture Bridge
     // -------------------------------------------------------------------------
 
-    private fun startAudioCapture() {
-        stopAudioCapture()
-        if (!hasAudioPermission()) {
-            updateState {
-                copy(
-                    isStreaming = false,
-                    statusText = "Microphone permission required to visualize audio"
-                )
-            }
-            return
-        }
-        spectrumProcessor.reset()
-        when (currentSourceMode) {
-            AudioSourceMode.OUTPUT_MIX -> startVisualizerCapture(currentSessionId)
-            AudioSourceMode.MICROPHONE -> startMicrophoneCapture()
+    private fun streamingStatusText(): String {
+        return when (AudioCaptureHub.sourceMode) {
+            AudioSourceMode.OUTPUT_MIX -> "Streaming Output Mix (session ${AudioCaptureHub.effectiveSessionId})"
+            AudioSourceMode.MICROPHONE -> "Streaming Microphone FFT (works with DRM)"
         }
     }
 
-    private fun stopAudioCapture() {
-        try {
-            visualizer?.enabled = false
-            visualizer?.release()
-        } catch (_: Exception) {
-        }
-        visualizer = null
-
-        micRunning.set(false)
-        try {
-            audioRecord?.stop()
-            audioRecord?.release()
-        } catch (_: Exception) {
-        }
-        audioRecord = null
-        micThread?.interrupt()
-        micThread = null
-    }
-
-    private fun startVisualizerCapture(audioSessionId: Int) {
-        try {
-            val viz = Visualizer(audioSessionId).apply {
-                captureSize = Visualizer.getCaptureSizeRange()[1]
-                scalingMode = Visualizer.SCALING_MODE_NORMALIZED
-                setDataCaptureListener(
-                    object : Visualizer.OnDataCaptureListener {
-                        override fun onWaveFormDataCapture(
-                            v: Visualizer?,
-                            waveform: ByteArray?,
-                            samplingRate: Int
-                        ) {
-                        }
-
-                        override fun onFftDataCapture(
-                            v: Visualizer?,
-                            fft: ByteArray?,
-                            samplingRate: Int
-                        ) {
-                            if (fft == null) return
-                            val bands = spectrumProcessor.computeFromVisualizerFft(
-                                fft = fft,
-                                samplingRateRaw = samplingRate,
-                                sensitivity = sharedSensitivity
-                            )
-                            sendBands(bands)
-                        }
-                    },
-                    Visualizer.getMaxCaptureRate(),
-                    false,
-                    true
-                )
-                enabled = true
-            }
-            visualizer = viz
+    private fun startBleAudioCapture() {
+        AudioCaptureHub.addFrameListener(bleFrameListener)
+        val started = AudioCaptureHub.acquire(this, AudioConsumer.BLE)
+        if (started) {
             updateState {
                 copy(
                     isStreaming = true,
-                    sourceMode = AudioSourceMode.OUTPUT_MIX,
-                    statusText = "Streaming Output Mix (session $audioSessionId)"
+                    statusText = streamingStatusText()
                 )
             }
-        } catch (_: SecurityException) {
+        } else {
+            AudioCaptureHub.removeFrameListener(bleFrameListener)
+            AudioCaptureHub.release(AudioConsumer.BLE)
             updateState {
                 copy(
                     isStreaming = false,
-                    statusText = "Audio permission denied for Visualizer"
-                )
-            }
-        } catch (e: Exception) {
-            updateState {
-                copy(
-                    isStreaming = false,
-                    statusText = "Visualizer error: ${e.message}"
+                    statusText = AudioCaptureHub.lastError ?: "Audio capture unavailable"
                 )
             }
         }
     }
 
-    private fun startMicrophoneCapture() {
-        val sampleRate = 44_100
-        val minBuf = AudioRecord.getMinBufferSize(
-            sampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
-        if (minBuf <= 0) {
-            updateState {
-                copy(
-                    isStreaming = false,
-                    statusText = "Microphone unavailable (buffer error $minBuf)"
-                )
-            }
-            return
-        }
-
-        val bufferSizeBytes = maxOf(minBuf * 2, 1024 * 2 * 2)
-        val recorder = try {
-            if (!hasAudioPermission()) {
-                updateState {
-                    copy(
-                        isStreaming = false,
-                        statusText = "Microphone permission required"
-                    )
-                }
-                return
-            }
-            AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                bufferSizeBytes
-            )
-        } catch (_: SecurityException) {
-            updateState {
-                copy(
-                    isStreaming = false,
-                    statusText = "Microphone permission denied"
-                )
-            }
-            return
-        } catch (e: Exception) {
-            updateState {
-                copy(
-                    isStreaming = false,
-                    statusText = "Mic init error: ${e.message}"
-                )
-            }
-            return
-        }
-
-        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-            recorder.release()
-            updateState {
-                copy(
-                    isStreaming = false,
-                    statusText = "Microphone failed to initialize"
-                )
-            }
-            return
-        }
-
-        audioRecord = recorder
-        micRunning.set(true)
-        try {
-            recorder.startRecording()
-        } catch (_: SecurityException) {
-            recorder.release()
-            audioRecord = null
-            micRunning.set(false)
-            updateState {
-                copy(
-                    isStreaming = false,
-                    statusText = "Microphone permission revoked"
-                )
-            }
-            return
-        }
-
-        val worker = Thread({
-            val pcm = ShortArray(1024)
-            while (micRunning.get() && !Thread.currentThread().isInterrupted) {
-                val read = recorder.read(pcm, 0, pcm.size)
-                if (read > 0) {
-                    val bands = spectrumProcessor.computeFromPcm(
-                        pcm = pcm,
-                        sampleCount = read,
-                        sampleRateHz = sampleRate.toDouble(),
-                        sensitivity = sharedSensitivity
-                    )
-                    sendBands(bands)
-                }
-            }
-        }, "MicFftThread")
-        micThread = worker
-        worker.start()
-
-        updateState {
-            copy(
-                isStreaming = true,
-                sourceMode = AudioSourceMode.MICROPHONE,
-                statusText = "Streaming Microphone FFT (works with DRM)"
-            )
-        }
+    private fun stopBleAudioCapture() {
+        AudioCaptureHub.removeFrameListener(bleFrameListener)
+        AudioCaptureHub.release(AudioConsumer.BLE)
     }
 }

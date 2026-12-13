@@ -15,7 +15,7 @@ const val NUM_BANDS = 64
 
 /**
  * Converts either Android Visualizer FFT bytes or raw 16-bit PCM microphone audio
- * into 16 logarithmically-spaced, treble-balanced, auto-gained spectrum bars (0..255).
+ * into logarithmically-spaced, treble-balanced, auto-gained spectrum bars (0..255).
  */
 class SpectrumProcessor(private val numBands: Int = NUM_BANDS) {
     private val smoothed = DoubleArray(numBands)
@@ -122,8 +122,10 @@ class SpectrumProcessor(private val numBands: Int = NUM_BANDS) {
     ): ByteArray {
         val maxBin = magnitudes.size
         val binWidthHz = sampleRateHz / fftLength.toDouble()
-        val fMin = 45.0
-        val fMax = min(14_000.0, sampleRateHz * 0.45)
+        // Focus on the musically active 65 Hz .. 9 kHz range so vocals, snare, guitars,
+        // and hi-hats spread evenly across the center and right side of the display.
+        val fMin = 65.0
+        val fMax = min(9_000.0, sampleRateHz * 0.42)
 
         val rawBands = DoubleArray(numBands)
         var frameMax = 0.0
@@ -133,6 +135,7 @@ class SpectrumProcessor(private val numBands: Int = NUM_BANDS) {
             val t1 = (band + 1).toDouble() / numBands
             val fLow = fMin * (fMax / fMin).pow(t0)
             val fHigh = fMin * (fMax / fMin).pow(t1)
+            val fCenter = sqrt(fLow * fHigh)
 
             val exactStart = (fLow / binWidthHz).coerceIn(1.0, (maxBin - 1).toDouble())
             val exactEnd = (fHigh / binWidthHz).coerceIn(exactStart, (maxBin - 1).toDouble())
@@ -140,7 +143,7 @@ class SpectrumProcessor(private val numBands: Int = NUM_BANDS) {
             val endBin = ceil(exactEnd).toInt().coerceIn(startBin + 1, maxBin)
 
             val combined = if ((exactEnd - exactStart) < 1.0) {
-                // Smooth linear interpolation for high band counts (e.g. 64) where low bands are < 1 FFT bin wide
+                // Smooth linear interpolation where low bands are narrower than 1 FFT bin
                 val centerBin = ((exactStart + exactEnd) * 0.5).coerceIn(1.0, (maxBin - 1).toDouble())
                 val lo = floor(centerBin).toInt().coerceIn(1, maxBin - 1)
                 val hi = (lo + 1).coerceAtMost(maxBin - 1)
@@ -157,17 +160,21 @@ class SpectrumProcessor(private val numBands: Int = NUM_BANDS) {
                     count++
                 }
                 val rms = if (count > 0) sqrt(sumSq / count) else 0.0
-                // Blend RMS + peak so wide high-frequency bands stay responsive to transients
-                (0.65 * rms) + (0.35 * peak)
+                // Favor peak over RMS in wide treble bands so hi-hats and vocals stay punchy
+                (0.35 * rms) + (0.65 * peak)
             }
 
-            // Pink-noise tilt compensation: tame sub-bass dominance & lift mids/treble
+            // Taper noise gate down in upper frequencies so quiet 8-bit Visualizer treble isn't zeroed out
             val bandRatio = band.toDouble() / (numBands - 1).coerceAtLeast(1)
-            val tiltGain = 0.72 + (2.35 * bandRatio.pow(1.15))
-            val gated = (combined - noiseFloor).coerceAtLeast(0.0) * tiltGain
+            val bandNoiseFloor = noiseFloor * (1.0 - 0.78 * bandRatio)
+
+            // Frequency-proportional pink-noise tilt (~3.6 dB/octave): tames sub-bass dominance
+            // and lifts mids/treble across the right half of the display.
+            val tiltGain = 0.42 * (fCenter / fMin).pow(0.60)
+            val gated = (combined - bandNoiseFloor).coerceAtLeast(0.0) * tiltGain
 
             // Logarithmic loudness compression (dB-like perception)
-            val compressed = ln(1.0 + gated * 1.9)
+            val compressed = ln(1.0 + gated * 3.2)
             rawBands[band] = compressed
             if (compressed > frameMax) frameMax = compressed
         }
@@ -184,7 +191,7 @@ class SpectrumProcessor(private val numBands: Int = NUM_BANDS) {
         for (band in 0 until numBands) {
             val normalized = ((rawBands[band] / runningPeak) * sens).coerceIn(0.0, 1.0)
             // Gentle contrast curve so peaks fill the full display height cleanly
-            val target = normalized.pow(1.12) * 255.0
+            val target = normalized.pow(1.08) * 255.0
 
             // Fast rise on beats, smooth fall between frames
             val prev = smoothed[band]
@@ -247,6 +254,49 @@ class SpectrumProcessor(private val numBands: Int = NUM_BANDS) {
                 i += len
             }
             len = len shl 1
+        }
+    }
+
+    companion object {
+        /**
+         * Resamples an unsigned-byte spectrum array (0..255) into [targetCount] normalized
+         * floats (0f..1f) written into [out]. Uses peak-weighted pooling when downsampling
+         * (e.g., 64 BLE bands -> 24 Android Auto bars) so beats stay crisp and responsive.
+         */
+        fun resampleBands(source: ByteArray, targetCount: Int, out: FloatArray) {
+            if (targetCount <= 0 || out.size < targetCount) return
+            if (source.isEmpty()) {
+                for (i in 0 until targetCount) out[i] = 0f
+                return
+            }
+
+            val srcLen = source.size
+            if (srcLen == targetCount) {
+                for (i in 0 until targetCount) {
+                    out[i] = ((source[i].toInt() and 0xFF) / 255f).coerceIn(0f, 1f)
+                }
+                return
+            }
+
+            for (i in 0 until targetCount) {
+                val startF = (i.toFloat() * srcLen) / targetCount
+                val endF = ((i + 1).toFloat() * srcLen) / targetCount
+                val startIdx = floor(startF.toDouble()).toInt().coerceIn(0, srcLen - 1)
+                val endIdx = ceil(endF.toDouble()).toInt().coerceIn(startIdx + 1, srcLen)
+
+                var sum = 0f
+                var peak = 0f
+                var count = 0
+                for (j in startIdx until endIdx) {
+                    val v = (source[j].toInt() and 0xFF) / 255f
+                    sum += v
+                    if (v > peak) peak = v
+                    count++
+                }
+                val avg = if (count > 0) sum / count else 0f
+                // Blend peak and average so downsampled bars retain punchy transients
+                out[i] = ((0.6f * peak) + (0.4f * avg)).coerceIn(0f, 1f)
+            }
         }
     }
 }
