@@ -1,0 +1,11 @@
+Privacy Policy for escaleram.viz
+Effective Date: 12/14/1998
+Manuel Esalera built the escaleram.viz app as a Free app. This service is provided by Manuel Escalera and is intended for use as is.
+Information Collection and Use
+escaleram.viz does not collect, store, transmit, or share any personal or sensitive user data. All app functions operate locally on your device.
+Third-Party Services
+This app does not use third-party analytics, advertising networks, or tracking SDKs that collect user information.
+This app does not knowingly collect personally identifiable information from anyone, including children under the age of 13.
+
+Contact Us
+If you have any questions about this Privacy Policy, please contact us at escaleram.dev@gmail.com.
